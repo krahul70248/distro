@@ -1417,6 +1417,22 @@ class TestOverall(DistroTestCase):
             assert distro_info[key] == value
         return distro_info
 
+    @pytest.mark.parametrize(
+        "os_release,expected",
+        [
+            ('NAME="Example Linux"\nID=example\nVERSION_ID=1.2\n', "Example Linux 1.2"),
+            ('NAME="Example Linux"\nID=example\n', "Example Linux"),
+            ('ID=example\nVERSION_ID=1.2\n', "1.2"),
+            ('NAME="Example Linux"\nPRETTY_NAME="Example OS"\n', "Example OS"),
+        ],
+    )
+    def test_pretty_name_without_other_sources(self, tmp_path, os_release, expected):
+        etc = tmp_path / "etc"
+        etc.mkdir()
+        (etc / "os-release").write_text(os_release, encoding="utf-8")
+        distribution = distro.LinuxDistribution(root_dir=str(tmp_path))
+        assert distribution.name(pretty=True) == expected
+
     def test_arch_release(self) -> None:
         desired_outcome = {
             "id": "arch",
