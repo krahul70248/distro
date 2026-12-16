@@ -45,7 +45,7 @@ from typing import (
     List,
     Optional,
     Sequence,
-    TextIO,
+    Union,
     Tuple,
     Type,
 )
@@ -897,14 +897,15 @@ class LinuxDistribution:
             or self._uname_attr("name")
         )
         if pretty:
+            fallback_name = name
             name = self.os_release_attr("pretty_name") or self.lsb_release_attr(
                 "description"
             )
             if not name:
-                name = self.distro_release_attr("name") or self._uname_attr("name")
+                name = self.distro_release_attr("name") or self._uname_attr("name") or fallback_name
                 version = self.version(pretty=True)
                 if version:
-                    name = f"{name} {version}"
+                    name = f"{name} {version}".strip()
         return name or ""
 
     def version(self, pretty: bool = False, best: bool = False) -> str:
@@ -1166,12 +1167,15 @@ class LinuxDistribution:
             A dictionary containing all information items.
         """
         if os.path.isfile(self.os_release_file):
-            with open(self.os_release_file, encoding="utf-8") as release_file:
-                return self._parse_os_release_content(release_file)
+            try:
+                with open(self.os_release_file, encoding="utf-8") as release_file:
+                    return self._parse_os_release_content(release_file)
+            except (OSError, UnicodeError):
+                return {}
         return {}
 
     @staticmethod
-    def _parse_os_release_content(lines: TextIO) -> Dict[str, str]:
+    def _parse_os_release_content(lines: Iterable[Union[str, bytes]]) -> Dict[str, str]:
         """
         Parse the lines of an os-release file.
 
@@ -1185,21 +1189,22 @@ class LinuxDistribution:
             A dictionary containing all information items.
         """
         props = {}
+        # Materialize the input once so recovery also works for pipes.
+        rows = [
+            (line.decode("utf-8") if isinstance(line, bytes) else line).rstrip("\r\n")
+            for line in lines
+        ]
         try:
-            lexer = shlex.shlex(lines, posix=True)
-            lexer.whitespace_split = True
-            tokens = list(lexer)
+            tokens = shlex.split("\n".join(rows), comments=True)
         except ValueError:
-            lines.seek(0)
             tokens = []
-            for line in lines:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    clean_v = v.strip("'\"")
-                    tokens.append(f"{k}={clean_v}")
+            for row in rows:
+                try:
+                    tokens.extend(shlex.split(row, comments=True))
+                except ValueError:
+                    if "=" in row:
+                        key, value = row.strip().split("=", 1)
+                        tokens.append(key + "=" + value.strip("'\""))
 
         for token in tokens:
             # At this point, all shell-like parsing has been done (i.e.
@@ -1211,7 +1216,8 @@ class LinuxDistribution:
             # Ignore any tokens that are not variable assignments
             if "=" in token:
                 k, v = token.split("=", 1)
-                props[k.lower()] = v
+                if k:
+                    props[k.lower()] = v
 
         if "version" in props:
             # extract release codename (if any) from version attribute
@@ -1252,7 +1258,7 @@ class LinuxDistribution:
         return self._parse_lsb_release_content(content)
 
     @staticmethod
-    def _parse_lsb_release_content(lines: Iterable[str]) -> Dict[str, str]:
+    def _parse_lsb_release_content(lines: Iterable[Union[str, bytes]]) -> Dict[str, str]:
         """
         Parse the output of the lsb_release command.
 
@@ -1267,12 +1273,14 @@ class LinuxDistribution:
         """
         props = {}
         for line in lines:
+            if isinstance(line, bytes):
+                line = line.decode("utf-8")
             kv = line.strip("\n").split(":", 1)
             if len(kv) != 2:
                 # Ignore lines without colon.
                 continue
-            k, v = kv[0], kv[1].strip()
-            if v == "n/a":
+            k, v = kv[0].strip(), kv[1].strip()
+            if v.lower() == "n/a":
                 v = ""
             props.update({k.replace(" ", "_").lower(): v})
         return props
@@ -1306,17 +1314,17 @@ class LinuxDistribution:
                 os.path.join(self.etc_dir, "debian_version"), encoding="ascii"
             ) as fp:
                 return fp.readline().rstrip()
-        except FileNotFoundError:
+        except (OSError, UnicodeError):
             return ""
 
     @cached_property
     def _armbian_version(self) -> str:
         try:
             with open(
-                os.path.join(self.etc_dir, "armbian-release"), encoding="ascii"
+                os.path.join(self.etc_dir, "armbian-release"), encoding="utf-8"
             ) as fp:
                 return self._parse_os_release_content(fp).get("version", "")
-        except FileNotFoundError:
+        except (OSError, UnicodeError):
             return ""
 
     @staticmethod
@@ -1426,14 +1434,14 @@ class LinuxDistribution:
                 # Only parse the first line. For instance, on SLES there
                 # are multiple lines. We don't want them...
                 return self._parse_distro_release_content(fp.readline())
-        except OSError:
+        except (OSError, UnicodeError):
             # Ignore not being able to read a specific, seemingly version
             # related file.
             # See https://github.com/python-distro/distro/issues/162
             return {}
 
     @staticmethod
-    def _parse_distro_release_content(line: str) -> Dict[str, str]:
+    def _parse_distro_release_content(line: Union[str, bytes]) -> Dict[str, str]:
         """
         Parse a line from a distro release file.
 
@@ -1444,6 +1452,8 @@ class LinuxDistribution:
         Returns:
             A dictionary containing all information items.
         """
+        if isinstance(line, bytes):
+            line = line.decode("utf-8")
         matches = _DISTRO_RELEASE_CONTENT_REVERSED_PATTERN.match(line.strip()[::-1])
         distro_info = {}
         if matches:
